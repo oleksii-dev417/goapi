@@ -9,6 +9,7 @@ import (
 	"gogurt/internal/factories"
 	"gogurt/internal/tools"
 	"gogurt/internal/tools/file_tools"
+	"strings"
 )
 
 // WorkflowPipe orchestrates a multi-step task by first planning and then executing.
@@ -21,18 +22,28 @@ type WorkflowPipe struct {
 func NewWorkflowPipe(ctx context.Context, cfg *config.Config) (*WorkflowPipe, error) {
 	llm := factories.GetLLM(cfg)
 	registry := tools.NewRegistry()
+	// Register all simple tools for the workflow
 	errs := registry.RegisterBatch([]*tools.Tool{
+		tools.UppercaseTool,
+		tools.ConcatenateTool,
+		tools.ReverseTool,
+		tools.PalindromeTool,
+		tools.AddTool,
+		tools.SubtractTool,
+		tools.MultiplyTool,
+		tools.DivideTool,
 		file_tools.ReadFileTool,
 		file_tools.WriteFileTool,
 		file_tools.ListFilesTool,
 	})
 	for _, err := range errs {
 		if err != nil {
+			// In a real application, you might want to handle this more gracefully
 			fmt.Printf("Warning: could not register tool: %v\n", err)
 		}
 	}
 
-	planner := agent.NewPlannerAgent(llm, registry)
+	planner := agent.NewPlannerAgent(llm)
 	worker := agent.NewWorkerAgent(registry)
 
 	return &WorkflowPipe{
@@ -43,8 +54,45 @@ func NewWorkflowPipe(ctx context.Context, cfg *config.Config) (*WorkflowPipe, er
 
 // Run executes the full plan-and-execute workflow.
 func (p *WorkflowPipe) Run(ctx context.Context, prompt string) (string, error) {
-	// 1. Plan the steps
-	planResult, err := p.planner.Invoke(ctx, prompt)
+	// 1. Create the prompt for the planner
+	registry := tools.NewRegistry()
+	errs := registry.RegisterBatch([]*tools.Tool{
+		tools.UppercaseTool,
+		tools.ConcatenateTool,
+		tools.ReverseTool,
+		tools.PalindromeTool,
+		tools.AddTool,
+		tools.SubtractTool,
+		tools.MultiplyTool,
+		tools.DivideTool,
+		file_tools.ReadFileTool,
+		file_tools.WriteFileTool,
+		file_tools.ListFilesTool,
+	})
+	for _, err := range errs {
+		if err != nil {
+			fmt.Printf("Warning: could not register tool: %v\n", err)
+		}
+	}
+
+	var toolDescriptions []string
+	for _, tool := range registry.ListTools() {
+		toolDescriptions = append(toolDescriptions, tool.Describe())
+	}
+
+	plannerPrompt := fmt.Sprintf(
+		"Based on the user's goal, create a plan consisting of a sequence of tool calls. "+
+			"Here are the available tools:\n\n%s\n\n"+
+			"Goal: %s\n\n"+
+			"Return ONLY a valid, flat JSON array of objects, where each object has a 'tool' and 'args' key. "+
+			"Do not include any comments or nested arrays. For example: "+
+			"[{\"tool\": \"duckduckgo_search\", \"args\": {\"query\": \"What is the capital of New Jersey?\", \"num_results\": 3}}]",
+		strings.Join(toolDescriptions, "\n"),
+		prompt,
+	)
+
+	// 2. Plan the steps
+	planResult, err := p.planner.Invoke(ctx, plannerPrompt)
 	if err != nil {
 		return "", fmt.Errorf("planning phase failed: %w", err)
 	}
@@ -58,27 +106,15 @@ func (p *WorkflowPipe) Run(ctx context.Context, prompt string) (string, error) {
 		return "No plan was generated to achieve the goal.", nil
 	}
 
-	// 2. Execute the steps sequentially
+	// 3. Execute the steps sequentially
 	var lastResult any
 
 	for i, step := range plan {
-		// For steps after the first, explicitly inject the previous result
-		// as the primary argument. This is a convention-based approach,
-		// assuming the main input field for text tools is "Text".
-		if i > 0 {
-			if step.Args == nil {
-				step.Args = make(map[string]any)
-			}
-			// Overwrite the "Text" argument with the output of the previous step.
-			step.Args["Text"] = lastResult
-		}
-
 		argsJSON, err := json.Marshal(step.Args)
 		if err != nil {
 			return "", fmt.Errorf("failed to marshal args for step %d: %w", i+1, err)
 		}
 
-		// The worker agent expects a single string in the format "tool_name:json_args"
 		task := fmt.Sprintf("%s:%s", step.Tool, string(argsJSON))
 
 		result, err := p.worker.Invoke(ctx, task)
